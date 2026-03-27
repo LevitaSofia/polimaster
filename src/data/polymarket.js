@@ -108,6 +108,7 @@ export function pickLatestLiveMarket(markets, nowMs = Date.now()) {
       const started = x.startMs === null ? true : x.startMs <= nowMs;
       return started && nowMs < x.endMs;
     })
+    .filter((x) => x.m.clobTokenIds && x.m.clobTokenIds.length > 0)
     .sort((a, b) => a.endMs - b.endMs);
 
   if (live.length) return live[0].m;
@@ -275,26 +276,54 @@ export function priceToBeatFromPolymarketMarket(market) {
 let cachedClobClient = null;
 
 /**
+ * Normaliza campos BigInt para strings decimais.
+ * O XRP tem IDs de token que ultrapassam a precisão do JavaScript Number.
+ */
+function normalizeEIP712Value(val) {
+  if (typeof val === "bigint") return val.toString();
+  if (typeof val === "string" && /^\d+$/.test(val)) return val;
+  return val;
+}
+
+/**
+ * Cria uma carteira ethers v6 com compatibilidade absoluta para o servidor da Polymarket.
+ */
+function createCompatibleWallet(privateKey) {
+  const wallet = new ethers.Wallet(privateKey);
+  
+  // O SDK chama _signTypedData internamente.
+  wallet._signTypedData = async (domain, types, value) => {
+    // 1. Filtro rigoroso de tipos (Remove EIP712Domain injetado pelo SDK)
+    const { EIP712Domain, ...relevantTypes } = types;
+    
+    // 2. Normalização do Domínio (ChainId deve ser Number puro no v6)
+    const cleanDomain = { ...domain };
+    if (cleanDomain.chainId) cleanDomain.chainId = Number(cleanDomain.chainId);
+
+    // 3. Normalização de Valores (Essencial para XRP/IDs longos)
+    const cleanValue = {};
+    for (const key in value) {
+      cleanValue[key] = normalizeEIP712Value(value[key]);
+    }
+
+    // 4. Assinatura nativa v6
+    return await wallet.signTypedData(cleanDomain, relevantTypes, cleanValue);
+  };
+
+  return wallet;
+}
+
+/**
  * Envia uma ordem real para o Polymarket CLOB
- * Utiliza o @polymarket/clob-client para assinar a ordem localmente.
  */
 export async function placeRelayerOrder({ tokenId, side, price, size }) {
   if (!process.env.WALLET_PRIVATE_KEY) {
-    throw new Error("Missing WALLET_PRIVATE_KEY. Coloque a sua chave privada da carteira no ficheiro .env!");
+    throw new Error("Missing WALLET_PRIVATE_KEY no .env");
   }
 
   if (!cachedClobClient) {
-    const wallet = new ethers.Wallet(process.env.WALLET_PRIVATE_KEY);
+    const wallet = createCompatibleWallet(process.env.WALLET_PRIVATE_KEY);
     
-    // Ajuste para compatibilidade entre ethers v6 e @polymarket/clob-client (que espera ethers v5)
-    // O SDK chama _signTypedData internamente; mapeamos para o método correto do v6.
-    wallet._signTypedData = (domain, types, value) => {
-      // Removemos o campo EIP712Domain dos types, pois o signTypedData do ethers v6 o adiciona automaticamente
-      const { EIP712Domain, ...relevantTypes } = types;
-      return wallet.signTypedData(domain, relevantTypes, value);
-    };
-
-    // Tenta carregar credenciais existentes do .env para evitar invalidar chaves anteriores
     let creds = null;
     if (process.env.POLYMARKET_API_KEY && process.env.POLYMARKET_API_SECRET && process.env.POLYMARKET_API_PASSPHRASE) {
       creds = {
@@ -304,11 +333,10 @@ export async function placeRelayerOrder({ tokenId, side, price, size }) {
       };
     }
 
-    // Se não houver credenciais no .env, derivamos novas (formato 2 para Gnosis Safe/Proxy)
     if (!creds) {
       const tempClient = new ClobClient("https://clob.polymarket.com", 137, wallet, undefined, 2, process.env.PROXY_ADDRESS);
       creds = await tempClient.deriveApiKey();
-      console.log("Novas credenciais CLOB geradas:", creds.key);
+      console.log("Novas credenciais CLOB geradas.");
     }
 
     cachedClobClient = new ClobClient("https://clob.polymarket.com", 137, wallet, creds, 2, process.env.PROXY_ADDRESS);
@@ -316,39 +344,44 @@ export async function placeRelayerOrder({ tokenId, side, price, size }) {
 
   const clobClient = cachedClobClient;
 
+  // Criação da ordem: garantimos que o tokenID seja tratado como string decimal pura (XRP issue)
+  // O XRP tem IDs como 89077455060153802984632332231552501115671307713789066937817034009529706763206
   const rawOrder = await clobClient.createOrder({
-    tokenID: tokenId,
-    price: parseFloat(price.toFixed(2)),
+    tokenID: String(tokenId).trim(),
+    price: Number(parseFloat(price).toFixed(2)),
     side: side.toUpperCase(), 
-    size: parseFloat(size.toFixed(2))
+    size: Number(parseFloat(size).toFixed(2))
   });
 
   let res = await clobClient.postOrder(rawOrder);
   
-  // Se houver erro de API Key inválida ou não autorizada, tentamos regenerar uma vez
-  if (res && res.error && (res.error.includes("Unauthorized") || res.error.includes("Invalid api key"))) {
-    console.warn("API Key inválida detectada. Tentando regenerar credenciais...");
-    const wallet = new ethers.Wallet(process.env.WALLET_PRIVATE_KEY);
-    wallet._signTypedData = (domain, types, value) => {
-      const { EIP712Domain, ...relevantTypes } = types;
-      return wallet.signTypedData(domain, relevantTypes, value);
-    };
+  // Tratamento de recuperação para erros críticos
+  if (res && res.error && (res.error.includes("Unauthorized") || res.error.includes("Invalid api key") || res.error.includes("invalid signature"))) {
+    console.warn(`[RECOVERY] Erro detectado (${res.error}). Forçando regeneração completa...`);
     
+    const wallet = createCompatibleWallet(process.env.WALLET_PRIVATE_KEY);
     const tempClient = new ClobClient("https://clob.polymarket.com", 137, wallet, undefined, 2, process.env.PROXY_ADDRESS);
     const newCreds = await tempClient.deriveApiKey();
+    
     cachedClobClient = new ClobClient("https://clob.polymarket.com", 137, wallet, newCreds, 2, process.env.PROXY_ADDRESS);
     
-    // Tenta enviar novamente com as novas credenciais
-    res = await cachedClobClient.postOrder(rawOrder);
+    const newRawOrder = await cachedClobClient.createOrder({
+      tokenID: String(tokenId).trim(),
+      price: Number(parseFloat(price).toFixed(2)),
+      side: side.toUpperCase(), 
+      size: Number(parseFloat(size).toFixed(2))
+    });
+
+    res = await cachedClobClient.postOrder(newRawOrder);
   }
 
   if (res && res.error) {
     throw new Error(`CLOB Order Error: ${res.error}`);
   }
+  
   if (res && res.success === false) {
     throw new Error(`CLOB Order Failed: ${res.errorMsg || 'unknown reason'}`);
   }
 
   return res;
 }
-
