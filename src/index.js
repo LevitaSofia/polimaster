@@ -1,6 +1,5 @@
+import "dotenv/config.js";
 import { CONFIG } from "./config.js";
-import { fetchKlines, fetchLastPrice } from "./data/binance.js";
-import { fetchChainlinkBtcUsd } from "./data/chainlink.js";
 import { startChainlinkPriceStream } from "./data/chainlinkWs.js";
 import { startPolymarketChainlinkPriceStream } from "./data/polymarketLiveWs.js";
 import {
@@ -12,19 +11,40 @@ import {
   fetchOrderBook,
   summarizeOrderBook
 } from "./data/polymarket.js";
-import { computeSessionVwap, computeVwapSeries } from "./indicators/vwap.js";
-import { computeRsi, sma, slopeLast } from "./indicators/rsi.js";
-import { computeMacd } from "./indicators/macd.js";
-import { computeHeikenAshi, countConsecutive } from "./indicators/heikenAshi.js";
-import { detectRegime } from "./engines/regime.js";
-import { scoreDirection, applyTimeAwareness } from "./engines/probability.js";
-import { computeEdge, decide } from "./engines/edge.js";
-import { appendCsvRow, formatNumber, formatPct, getCandleWindowTiming, sleep } from "./utils.js";
+import { formatNumber, formatPct, getCandleWindowTiming, sleep } from "./utils.js";
 import { startBinanceTradeStream } from "./data/binanceWs.js";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { applyGlobalProxyFromEnv } from "./net/proxy.js";
+import { createInitialState, computeStats, computeDailyStats } from "./simulation/state.js";
+import { openBet, closeBet, resolveWinningSide } from "./simulation/bet.js";
+import { loadSimulationState, saveSimulationState } from "./simulation/persist.js";
+import { renderSimulationPanel } from "./simulation/report.js";
+import { fetchWalletBalance } from "./data/wallet.js";
+import { sendTelegram, msgApostaAberta, msgApostaFechada, msgStatus, msgBotOnline } from "./net/telegram.js";
+
+// --- Configuração do paper trading ---
+const BET_AMOUNT = Number(process.env.PAPER_BET_AMOUNT) || 1.0;
+const INITIAL_BALANCE = Number(process.env.PAPER_INITIAL_BALANCE) || 10.0;
+const WALLET_ADDRESS = CONFIG.wallet.funderAddress;
+
+import { processAssetTick } from "./assetPipeline.js";
+import { ACTIVE_ASSETS, ASSETS } from "./config.js";
+
+
+// --- Handlers globais para depurar fechamentos inesperados ---
+process.on("unhandledRejection", (reason) => {
+  console.error("\n❌ UNHANDLED REJECTION:", reason);
+  if (reason instanceof Error) console.error(reason.stack);
+});
+process.on("uncaughtException", (err) => {
+  console.error("\n❌ UNCAUGHT EXCEPTION:", err);
+  if (err instanceof Error) console.error(err.stack);
+  process.exit(1);
+});
+
+
 
 function countVwapCrosses(closes, vwapSeries, lookback) {
   if (closes.length < lookback || vwapSeries.length < lookback) return null;
@@ -55,7 +75,9 @@ const ANSI = {
   lightRed: "\x1b[91m",
   gray: "\x1b[90m",
   white: "\x1b[97m",
-  dim: "\x1b[2m"
+  dim: "\x1b[2m",
+  bold: "\x1b[1m",
+  cyan: "\x1b[36m"
 };
 
 function screenWidth() {
@@ -70,13 +92,19 @@ function sepLine(ch = "─") {
 
 function renderScreen(text) {
   try {
-    readline.cursorTo(process.stdout, 0, 0);
-    readline.clearScreenDown(process.stdout);
-  } catch {
-    // ignore
+    if (process.stdout.isTTY) {
+      readline.cursorTo(process.stdout, 0, 0);
+      readline.clearScreenDown(process.stdout);
+    } else {
+      // Se não for TTY, imprime um divisor claro
+      process.stdout.write("\n" + "=".repeat(20) + " TICK " + "=".repeat(20) + "\n");
+    }
+    process.stdout.write(text);
+  } catch (err) {
+    // Falha silenciosa
   }
-  process.stdout.write(text);
 }
+
 
 function stripAnsi(s) {
   return String(s).replace(/\x1b\[[0-9;]*m/g, "");
@@ -198,112 +226,36 @@ function getBtcSession(now = new Date()) {
   return "Off-hours";
 }
 
-function parsePriceToBeat(market) {
-  const text = String(market?.question ?? market?.title ?? "");
-  if (!text) return null;
-  const m = text.match(/price\s*to\s*beat[^\d$]*\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)/i);
-  if (!m) return null;
-  const raw = m[1].replace(/,/g, "");
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : null;
-}
 
-const dumpedMarkets = new Set();
+const marketCaches = {};
 
-function safeFileSlug(x) {
-  return String(x ?? "")
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/(^-|-$)/g, "")
-    .slice(0, 120);
-}
-
-function extractNumericFromMarket(market) {
-  const directKeys = [
-    "priceToBeat",
-    "price_to_beat",
-    "strikePrice",
-    "strike_price",
-    "strike",
-    "threshold",
-    "thresholdPrice",
-    "threshold_price",
-    "targetPrice",
-    "target_price",
-    "referencePrice",
-    "reference_price"
-  ];
-
-  for (const k of directKeys) {
-    const v = market?.[k];
-    const n = typeof v === "string" ? Number(v) : typeof v === "number" ? v : NaN;
-    if (Number.isFinite(n)) return n;
-  }
-
-  const seen = new Set();
-  const stack = [{ obj: market, depth: 0 }];
-
-  while (stack.length) {
-    const { obj, depth } = stack.pop();
-    if (!obj || typeof obj !== "object") continue;
-    if (seen.has(obj) || depth > 6) continue;
-    seen.add(obj);
-
-    const entries = Array.isArray(obj) ? obj.entries() : Object.entries(obj);
-    for (const [key, value] of entries) {
-      const k = String(key).toLowerCase();
-      if (value && typeof value === "object") {
-        stack.push({ obj: value, depth: depth + 1 });
-        continue;
-      }
-
-      if (!/(price|strike|threshold|target|beat)/i.test(k)) continue;
-
-      const n = typeof value === "string" ? Number(value) : typeof value === "number" ? value : NaN;
-      if (!Number.isFinite(n)) continue;
-
-      if (n > 1000 && n < 2_000_000) return n;
-    }
-  }
-
-  return null;
-}
-
-function priceToBeatFromPolymarketMarket(market) {
-  const n = extractNumericFromMarket(market);
-  if (n !== null) return n;
-  return parsePriceToBeat(market);
-}
-
-const marketCache = {
-  market: null,
-  fetchedAtMs: 0
-};
-
-async function resolveCurrentBtc15mMarket() {
-  if (CONFIG.polymarket.marketSlug) {
-    return await fetchMarketBySlug(CONFIG.polymarket.marketSlug);
-  }
-
-  if (!CONFIG.polymarket.autoSelectLatest) return null;
+async function resolveCurrentMarket(assetConfig) {
+  if (!CONFIG.polymarket.autoSelectLatest || !assetConfig.polymarket.seriesId) return null;
 
   const now = Date.now();
-  if (marketCache.market && now - marketCache.fetchedAtMs < CONFIG.pollIntervalMs) {
-    return marketCache.market;
+  if (!marketCaches[assetConfig.id]) {
+    marketCaches[assetConfig.id] = { market: null, fetchedAtMs: 0 };
+  }
+  const cache = marketCaches[assetConfig.id];
+
+  if (cache.market && now - cache.fetchedAtMs < CONFIG.pollIntervalMs) {
+    return cache.market;
   }
 
-  const events = await fetchLiveEventsBySeriesId({ seriesId: CONFIG.polymarket.seriesId, limit: 25 });
-  const markets = flattenEventMarkets(events);
-  const picked = pickLatestLiveMarket(markets);
-
-  marketCache.market = picked;
-  marketCache.fetchedAtMs = now;
-  return picked;
+  try {
+    const events = await fetchLiveEventsBySeriesId({ seriesId: assetConfig.polymarket.seriesId, limit: 25 });
+    const markets = flattenEventMarkets(events);
+    const picked = pickLatestLiveMarket(markets);
+    cache.market = picked;
+    cache.fetchedAtMs = now;
+    return picked;
+  } catch (err) {
+    return null;
+  }
 }
 
-async function fetchPolymarketSnapshot() {
-  const market = await resolveCurrentBtc15mMarket();
+async function fetchPolymarketSnapshot(assetConfig) {
+  const market = await resolveCurrentMarket(assetConfig);
 
   if (!market) return { ok: false, reason: "market_not_found" };
 
@@ -323,12 +275,12 @@ async function fetchPolymarketSnapshot() {
     const tokenId = clobTokenIds[i] ? String(clobTokenIds[i]) : null;
     if (!tokenId) continue;
 
-    if (label.toLowerCase() === CONFIG.polymarket.upOutcomeLabel.toLowerCase()) upTokenId = tokenId;
-    if (label.toLowerCase() === CONFIG.polymarket.downOutcomeLabel.toLowerCase()) downTokenId = tokenId;
+    if (label.toLowerCase() === assetConfig.polymarket.upOutcomeLabel.toLowerCase()) upTokenId = tokenId;
+    if (label.toLowerCase() === assetConfig.polymarket.downOutcomeLabel.toLowerCase()) downTokenId = tokenId;
   }
 
-  const upIndex = outcomes.findIndex((x) => String(x).toLowerCase() === CONFIG.polymarket.upOutcomeLabel.toLowerCase());
-  const downIndex = outcomes.findIndex((x) => String(x).toLowerCase() === CONFIG.polymarket.downOutcomeLabel.toLowerCase());
+  const upIndex = outcomes.findIndex((x) => String(x).toLowerCase() === assetConfig.polymarket.upOutcomeLabel.toLowerCase());
+  const downIndex = outcomes.findIndex((x) => String(x).toLowerCase() === assetConfig.polymarket.downOutcomeLabel.toLowerCase());
 
   const gammaYes = upIndex >= 0 ? Number(outcomePrices[upIndex]) : null;
   const gammaNo = downIndex >= 0 ? Number(outcomePrices[downIndex]) : null;
@@ -396,333 +348,162 @@ async function fetchPolymarketSnapshot() {
 }
 
 async function main() {
-  const binanceStream = startBinanceTradeStream({ symbol: CONFIG.symbol });
-  const polymarketLiveStream = startPolymarketChainlinkPriceStream({});
-  const chainlinkStream = startChainlinkPriceStream({});
+  const streams = {};
+  const states = {};
 
-  let prevSpotPrice = null;
-  let prevCurrentPrice = null;
-  let priceToBeatState = { slug: null, value: null, setAtMs: null };
+  for (const assetId of ACTIVE_ASSETS) {
+    const asset = ASSETS[assetId];
+    streams[assetId] = {
+      binance: startBinanceTradeStream({ symbol: asset.symbol }),
+      polymarketLive: startPolymarketChainlinkPriceStream({ symbolIncludes: asset.symbol }),
+      chainlink: startChainlinkPriceStream({ aggregator: asset.chainlink.aggregator })
+    };
+    states[assetId] = {
+      prevSpotPrice: null,
+      prevCurrentPrice: null,
+      priceToBeatState: { slug: null, value: null, setAtMs: null },
+      prevMarketSlug: null
+    };
+  }
 
-  const header = [
-    "timestamp",
-    "entry_minute",
-    "time_left_min",
-    "regime",
-    "signal",
-    "model_up",
-    "model_down",
-    "mkt_up",
-    "mkt_down",
-    "edge_up",
-    "edge_down",
-    "recommendation"
-  ];
+  const initialState = createInitialState({ initialBalance: INITIAL_BALANCE });
+  let simState = loadSimulationState(initialState);
+
+  // Se estiver em modo REAL, começamos com saldo 0 até o primeiro fetch da carteira
+  if (CONFIG.relayer.realTrading) {
+    simState.balance = 0;
+  }
+
+  // Notifica no Telegram que o bot subiu
+  await sendTelegram(msgBotOnline());
+
+  let ticks = 0;
+
 
   while (true) {
-    const timing = getCandleWindowTiming(CONFIG.candleWindowMinutes);
-
-    const wsTick = binanceStream.getLast();
-    const wsPrice = wsTick?.price ?? null;
-
-    const polymarketWsTick = polymarketLiveStream.getLast();
-    const polymarketWsPrice = polymarketWsTick?.price ?? null;
-
-    const chainlinkWsTick = chainlinkStream.getLast();
-    const chainlinkWsPrice = chainlinkWsTick?.price ?? null;
-
+    ticks += 1;
     try {
-      const chainlinkPromise = polymarketWsPrice !== null
-        ? Promise.resolve({ price: polymarketWsPrice, updatedAt: polymarketWsTick?.updatedAt ?? null, source: "polymarket_ws" })
-        : chainlinkWsPrice !== null
-          ? Promise.resolve({ price: chainlinkWsPrice, updatedAt: chainlinkWsTick?.updatedAt ?? null, source: "chainlink_ws" })
-          : fetchChainlinkBtcUsd();
+      const daily = computeDailyStats(simState);
+      const isStopLossHit = daily.pnl <= -CONFIG.relayer.dailyStopLoss;
+      const isTargetHit = daily.pnl >= CONFIG.relayer.dailyProfitTarget;
+      const riskActive = isStopLossHit || isTargetHit;
 
-      const [klines1m, klines5m, lastPrice, chainlink, poly] = await Promise.all([
-        fetchKlines({ interval: "1m", limit: 240 }),
-        fetchKlines({ interval: "5m", limit: 200 }),
-        fetchLastPrice(),
-        chainlinkPromise,
-        fetchPolymarketSnapshot()
-      ]);
+      const walletData = await fetchWalletBalance().catch(() => null);
+      const walletBalance = walletData?.balance ?? null;
+      const walletAllowance = walletData?.allowance ?? null;
 
-      const settlementMs = poly.ok && poly.market?.endDate ? new Date(poly.market.endDate).getTime() : null;
-      const settlementLeftMin = settlementMs ? (settlementMs - Date.now()) / 60_000 : null;
-
-      const timeLeftMin = settlementLeftMin ?? timing.remainingMinutes;
-
-      const candles = klines1m;
-      const closes = candles.map((c) => c.close);
-
-      const vwap = computeSessionVwap(candles);
-      const vwapSeries = computeVwapSeries(candles);
-      const vwapNow = vwapSeries[vwapSeries.length - 1];
-
-      const lookback = CONFIG.vwapSlopeLookbackMinutes;
-      const vwapSlope = vwapSeries.length >= lookback ? (vwapNow - vwapSeries[vwapSeries.length - lookback]) / lookback : null;
-      const vwapDist = vwapNow ? (lastPrice - vwapNow) / vwapNow : null;
-
-      const rsiNow = computeRsi(closes, CONFIG.rsiPeriod);
-      const rsiSeries = [];
-      for (let i = 0; i < closes.length; i += 1) {
-        const sub = closes.slice(0, i + 1);
-        const r = computeRsi(sub, CONFIG.rsiPeriod);
-        if (r !== null) rsiSeries.push(r);
-      }
-      const rsiMa = sma(rsiSeries, CONFIG.rsiMaPeriod);
-      const rsiSlope = slopeLast(rsiSeries, 3);
-
-      const macd = computeMacd(closes, CONFIG.macdFast, CONFIG.macdSlow, CONFIG.macdSignal);
-
-      const ha = computeHeikenAshi(candles);
-      const consec = countConsecutive(ha);
-
-      const vwapCrossCount = countVwapCrosses(closes, vwapSeries, 20);
-      const volumeRecent = candles.slice(-20).reduce((a, c) => a + c.volume, 0);
-      const volumeAvg = candles.slice(-120).reduce((a, c) => a + c.volume, 0) / 6;
-
-      const failedVwapReclaim = vwapNow !== null && vwapSeries.length >= 3
-        ? closes[closes.length - 1] < vwapNow && closes[closes.length - 2] > vwapSeries[vwapSeries.length - 2]
-        : false;
-
-      const regimeInfo = detectRegime({
-        price: lastPrice,
-        vwap: vwapNow,
-        vwapSlope,
-        vwapCrossCount,
-        volumeRecent,
-        volumeAvg
-      });
-
-      const scored = scoreDirection({
-        price: lastPrice,
-        vwap: vwapNow,
-        vwapSlope,
-        rsi: rsiNow,
-        rsiSlope,
-        macd,
-        heikenColor: consec.color,
-        heikenCount: consec.count,
-        failedVwapReclaim
-      });
-
-      const timeAware = applyTimeAwareness(scored.rawUp, timeLeftMin, CONFIG.candleWindowMinutes);
-
-      const marketUp = poly.ok ? poly.prices.up : null;
-      const marketDown = poly.ok ? poly.prices.down : null;
-      const edge = computeEdge({ modelUp: timeAware.adjustedUp, modelDown: timeAware.adjustedDown, marketYes: marketUp, marketNo: marketDown });
-
-      const rec = decide({ remainingMinutes: timeLeftMin, edgeUp: edge.edgeUp, edgeDown: edge.edgeDown, modelUp: timeAware.adjustedUp, modelDown: timeAware.adjustedDown });
-
-      const vwapSlopeLabel = vwapSlope === null ? "-" : vwapSlope > 0 ? "UP" : vwapSlope < 0 ? "DOWN" : "FLAT";
-
-      const macdLabel = macd === null
-        ? "-"
-        : macd.hist < 0
-          ? (macd.histDelta !== null && macd.histDelta < 0 ? "bearish (expanding)" : "bearish")
-          : (macd.histDelta !== null && macd.histDelta > 0 ? "bullish (expanding)" : "bullish");
-
-      const lastCandle = klines1m.length ? klines1m[klines1m.length - 1] : null;
-      const lastClose = lastCandle?.close ?? null;
-      const close1mAgo = klines1m.length >= 2 ? klines1m[klines1m.length - 2]?.close ?? null : null;
-      const close3mAgo = klines1m.length >= 4 ? klines1m[klines1m.length - 4]?.close ?? null : null;
-      const delta1m = lastClose !== null && close1mAgo !== null ? lastClose - close1mAgo : null;
-      const delta3m = lastClose !== null && close3mAgo !== null ? lastClose - close3mAgo : null;
-
-      const haNarrative = (consec.color ?? "").toLowerCase() === "green" ? "LONG" : (consec.color ?? "").toLowerCase() === "red" ? "SHORT" : "NEUTRAL";
-      const rsiNarrative = narrativeFromSlope(rsiSlope);
-      const macdNarrative = narrativeFromSign(macd?.hist ?? null);
-      const vwapNarrative = narrativeFromSign(vwapDist);
-
-      const pLong = timeAware?.adjustedUp ?? null;
-      const pShort = timeAware?.adjustedDown ?? null;
-      const predictNarrative = (pLong !== null && pShort !== null && Number.isFinite(pLong) && Number.isFinite(pShort))
-        ? (pLong > pShort ? "LONG" : pShort > pLong ? "SHORT" : "NEUTRAL")
-        : "NEUTRAL";
-      const predictValue = `${ANSI.green}LONG${ANSI.reset} ${ANSI.green}${formatProbPct(pLong, 0)}${ANSI.reset} / ${ANSI.red}SHORT${ANSI.reset} ${ANSI.red}${formatProbPct(pShort, 0)}${ANSI.reset}`;
-      const predictLine = `Predict: ${predictValue}`;
-
-      const marketUpStr = `${marketUp ?? "-"}${marketUp === null || marketUp === undefined ? "" : "¢"}`;
-      const marketDownStr = `${marketDown ?? "-"}${marketDown === null || marketDown === undefined ? "" : "¢"}`;
-      const polyHeaderValue = `${ANSI.green}↑ UP${ANSI.reset} ${marketUpStr}  |  ${ANSI.red}↓ DOWN${ANSI.reset} ${marketDownStr}`;
-
-      const heikenValue = `${consec.color ?? "-"} x${consec.count}`;
-      const heikenLine = formatNarrativeValue("Heiken Ashi", heikenValue, haNarrative);
-
-      const rsiArrow = rsiSlope !== null && rsiSlope < 0 ? "↓" : rsiSlope !== null && rsiSlope > 0 ? "↑" : "-";
-      const rsiValue = `${formatNumber(rsiNow, 1)} ${rsiArrow}`;
-      const rsiLine = formatNarrativeValue("RSI", rsiValue, rsiNarrative);
-
-      const macdLine = formatNarrativeValue("MACD", macdLabel, macdNarrative);
-
-      const delta1Narrative = narrativeFromSign(delta1m);
-      const delta3Narrative = narrativeFromSign(delta3m);
-      const deltaValue = `${colorByNarrative(formatSignedDelta(delta1m, lastClose), delta1Narrative)} | ${colorByNarrative(formatSignedDelta(delta3m, lastClose), delta3Narrative)}`;
-      const deltaLine = `Delta 1/3Min: ${deltaValue}`;
-
-      const vwapValue = `${formatNumber(vwapNow, 0)} (${formatPct(vwapDist, 2)}) | slope: ${vwapSlopeLabel}`;
-      const vwapLine = formatNarrativeValue("VWAP", vwapValue, vwapNarrative);
-
-      const signal = rec.action === "ENTER" ? (rec.side === "UP" ? "BUY UP" : "BUY DOWN") : "NO TRADE";
-
-      const actionLine = rec.action === "ENTER"
-        ? `${rec.action} NOW (${rec.phase} ENTRY)`
-        : `NO TRADE (${rec.phase})`;
-
-      const spreadUp = poly.ok ? poly.orderbook.up.spread : null;
-      const spreadDown = poly.ok ? poly.orderbook.down.spread : null;
-
-      const spread = spreadUp !== null && spreadDown !== null ? Math.max(spreadUp, spreadDown) : (spreadUp ?? spreadDown);
-      const liquidity = poly.ok
-        ? (Number(poly.market?.liquidityNum) || Number(poly.market?.liquidity) || null)
-        : null;
-
-      const spotPrice = wsPrice ?? lastPrice;
-      const currentPrice = chainlink?.price ?? null;
-      const marketSlug = poly.ok ? String(poly.market?.slug ?? "") : "";
-      const marketStartMs = poly.ok && poly.market?.eventStartTime ? new Date(poly.market.eventStartTime).getTime() : null;
-
-      if (marketSlug && priceToBeatState.slug !== marketSlug) {
-        priceToBeatState = { slug: marketSlug, value: null, setAtMs: null };
-      }
-
-      if (priceToBeatState.slug && priceToBeatState.value === null && currentPrice !== null) {
-        const nowMs = Date.now();
-        const okToLatch = marketStartMs === null ? true : nowMs >= marketStartMs;
-        if (okToLatch) {
-          priceToBeatState = { slug: priceToBeatState.slug, value: Number(currentPrice), setAtMs: nowMs };
+      
+      // Sincroniza o saldo da simulação com o saldo REAL se estiver em modo real
+      if (CONFIG.relayer.realTrading && walletBalance !== null) {
+        if (simState.balance === 0) {
+          // No primeiro fetch real, redefinimos a base para o lucro ser 0
+          simState.initialBalance = walletBalance;
         }
+        simState.balance = walletBalance;
+      } else if (CONFIG.relayer.realTrading && walletBalance === null && ticks === 1) {
+        simState.balance = 0;
       }
 
-      const priceToBeat = priceToBeatState.slug === marketSlug ? priceToBeatState.value : null;
-      const currentPriceBaseLine = colorPriceLine({
-        label: "CURRENT PRICE",
-        price: currentPrice,
-        prevPrice: prevCurrentPrice,
-        decimals: 2,
-        prefix: "$"
+
+
+      const promises = ACTIVE_ASSETS.map(assetId => {
+        const assetConfig = ASSETS[assetId];
+        return processAssetTick({
+          assetId,
+          assetConfig,
+          streams: streams[assetId],
+          state: states[assetId],
+          simState,
+          walletBalance,
+          walletAddress: WALLET_ADDRESS,
+          betAmount: BET_AMOUNT,
+          fetchPolymarketSnapshot,
+          riskActive: riskActive // Nova flag de trava
+        }).then(res => ({ assetId, res })).catch(err => {
+          return { assetId, error: err };
+        });
       });
 
-      const ptbDelta = (currentPrice !== null && priceToBeat !== null && Number.isFinite(currentPrice) && Number.isFinite(priceToBeat))
-        ? currentPrice - priceToBeat
-        : null;
-      const ptbDeltaColor = ptbDelta === null
-        ? ANSI.gray
-        : ptbDelta > 0
-          ? ANSI.green
-          : ptbDelta < 0
-            ? ANSI.red
-            : ANSI.gray;
-      const ptbDeltaText = ptbDelta === null
-        ? `${ANSI.gray}-${ANSI.reset}`
-        : `${ptbDeltaColor}${ptbDelta > 0 ? "+" : ptbDelta < 0 ? "-" : ""}$${Math.abs(ptbDelta).toFixed(2)}${ANSI.reset}`;
-      const currentPriceValue = currentPriceBaseLine.split(": ")[1] ?? currentPriceBaseLine;
-      const currentPriceLine = kv("CURRENT PRICE:", `${currentPriceValue} (${ptbDeltaText})`);
+      const tickResults = await Promise.all(promises);
 
-      if (poly.ok && poly.market && priceToBeatState.value === null) {
-        const slug = safeFileSlug(poly.market.slug || poly.market.id || "market");
-        if (slug && !dumpedMarkets.has(slug)) {
-          dumpedMarkets.add(slug);
-          try {
-            fs.mkdirSync("./logs", { recursive: true });
-            fs.writeFileSync(path.join("./logs", `polymarket_market_${slug}.json`), JSON.stringify(poly.market, null, 2), "utf8");
-          } catch {
-            // ignore
-          }
+      const lines = [];
+      lines.push(sepLine("━"));
+      lines.push(centerText(`${ANSI.white}MULTI-ASSET POLYMARKET TERMINAL${ANSI.reset}`, screenWidth()));
+      lines.push(sepLine("━"));
+
+      for (const { assetId, res, error } of tickResults) {
+        if (error) {
+          lines.push(`Error computing ${assetId}: ${error.message}`);
+          continue;
         }
+
+        const {
+          timeLeftMin, settlementLeftMin, poly, timeAware, edge, priceToBeat,
+          spotPrice, currentPrice, lastPrice, vwapNow, vwapSlope, vwapDist,
+          rsiNow, rsiSlope, macd, consec, rec, volBps
+        } = res;
+
+        const timeColor = timeLeftMin >= 10 ? ANSI.green : timeLeftMin >= 5 ? ANSI.yellow : ANSI.red;
+        lines.push(section(`[ ${assetId} ]`));
+        
+        const marketSlug = poly.ok ? (poly.market?.slug ?? "-") : "Market not found";
+        lines.push(kv("Market:", marketSlug));
+        lines.push(kv("Time left:", `${timeColor}${fmtTimeLeft(timeLeftMin)}${ANSI.reset}`));
+
+        const marketUp = poly.ok ? poly.prices.up : null;
+        const marketDown = poly.ok ? poly.prices.down : null;
+        const polyHeaderValue = `${ANSI.green}↑ UP${ANSI.reset} ${marketUp ?? "-"}¢ | ${ANSI.red}↓ DOWN${ANSI.reset} ${marketDown ?? "-"}¢`;
+
+        // Mostrar probabilidade calibrada do modelo
+        const modelProbUp = rec.details?.probUp ?? timeAware?.adjustedUp;
+        const modelProbDown = rec.details?.probDown ?? timeAware?.adjustedDown;
+        const predictValue = `${ANSI.green}UP ${formatProbPct(modelProbUp, 0)}${ANSI.reset} | ${ANSI.red}DOWN ${formatProbPct(modelProbDown, 0)}${ANSI.reset}`;
+        
+        const currentPriceLine = colorPriceLine({ label: "PRICE", price: currentPrice, prevPrice: states[assetId].prevCurrentPrice, decimals: 2, prefix: "$" });
+        const ptbDelta = (currentPrice !== null && priceToBeat !== null && Number.isFinite(currentPrice) && Number.isFinite(priceToBeat))
+          ? currentPrice - priceToBeat
+          : null;
+        
+        const ptbDeltaText = ptbDelta === null ? `${ANSI.gray}-${ANSI.reset}` : `${ptbDelta > 0 ? ANSI.green + "+" : ANSI.red + "-"}$${Math.abs(ptbDelta).toFixed(2)}${ANSI.reset}`;
+        
+        const zStr = rec.details?.z != null ? `z:${rec.details.z.toFixed(1)}` : "";
+        const volStr = volBps != null ? `vol:${volBps.toFixed(0)}bp` : "";
+        
+        lines.push(kv("Model:", `${predictValue} ${zStr} ${volStr}`));
+        lines.push(kv("Phase:", `${rec.phase} | ${rec.strength}`));
+        lines.push(kv("Action:", `${rec.action === "ENTER" ? `${ANSI.green}${ANSI.bold}BUY ${rec.side} ← ${rec.reason}${ANSI.reset}` : `${ANSI.gray}${rec.reason}${ANSI.reset}`}`));
+        lines.push(kv("Polymarket:", polyHeaderValue));
+        lines.push(kv("Current:", `${currentPriceLine.split(": ")[1]} (dist: ${ptbDeltaText})`));
+        const ptbDecimals = priceToBeat !== null && priceToBeat < 10 ? 4 : 2;
+        lines.push(kv("PriceBeat:", `$${formatNumber(priceToBeat, ptbDecimals) || "-"}`));
+        lines.push(sepLine("-"));
       }
 
-      const binanceSpotBaseLine = colorPriceLine({ label: "BTC (Binance)", price: spotPrice, prevPrice: prevSpotPrice, decimals: 0, prefix: "$" });
-      const diffLine = (spotPrice !== null && currentPrice !== null && Number.isFinite(spotPrice) && Number.isFinite(currentPrice) && currentPrice !== 0)
-        ? (() => {
-          const diffUsd = spotPrice - currentPrice;
-          const diffPct = (diffUsd / currentPrice) * 100;
-          const sign = diffUsd > 0 ? "+" : diffUsd < 0 ? "-" : "";
-          return ` (${sign}$${Math.abs(diffUsd).toFixed(2)}, ${sign}${Math.abs(diffPct).toFixed(2)}%)`;
-        })()
-        : "";
-      const binanceSpotLine = `${binanceSpotBaseLine}${diffLine}`;
-      const binanceSpotValue = binanceSpotLine.split(": ")[1] ?? binanceSpotLine;
-      const binanceSpotKvLine = kv("BTC (Binance):", binanceSpotValue);
+      const simStats = computeStats(simState);
+      const simPanel = renderSimulationPanel({
+        state: simState,
+        stats: simStats,
+        walletBalance,
+        walletAllowance,
+        walletAddress: CONFIG.wallet.funderAddress,
+        dailyPnl: daily.pnl,
+        isReal: CONFIG.relayer.realTrading
+      });
 
-      const titleLine = poly.ok ? `${poly.market?.question ?? "-"}` : "-";
-      const marketLine = kv("Market:", poly.ok ? (poly.market?.slug ?? "-") : "-");
+      if (isStopLossHit) {
+        lines.push(`${ANSI.red}${ANSI.bold}🛑 STOP-LOSS DIÁRIO ATINGIDO! (${daily.pnl.toFixed(2)})${ANSI.reset}`);
+      } else if (isTargetHit) {
+        lines.push(`${ANSI.green}${ANSI.bold}🎯 META DIÁRIA ATINGIDA! (${daily.pnl.toFixed(2)})${ANSI.reset}`);
+      }
 
-      const timeColor = timeLeftMin >= 10 && timeLeftMin <= 15
-        ? ANSI.green
-        : timeLeftMin >= 5 && timeLeftMin < 10
-          ? ANSI.yellow
-          : timeLeftMin >= 0 && timeLeftMin < 5
-            ? ANSI.red
-            : ANSI.reset;
-      const timeLeftLine = `⏱ Time left: ${timeColor}${fmtTimeLeft(timeLeftMin)}${ANSI.reset}`;
-
-      const polyTimeLeftColor = settlementLeftMin !== null
-        ? (settlementLeftMin >= 10 && settlementLeftMin <= 15
-          ? ANSI.green
-          : settlementLeftMin >= 5 && settlementLeftMin < 10
-            ? ANSI.yellow
-            : settlementLeftMin >= 0 && settlementLeftMin < 5
-              ? ANSI.red
-              : ANSI.reset)
-        : ANSI.reset;
-
-      const lines = [
-        titleLine,
-        marketLine,
-        kv("Time left:", `${timeColor}${fmtTimeLeft(timeLeftMin)}${ANSI.reset}`),
-        "",
-        sepLine(),
-        "",
-        kv("TA Predict:", predictValue),
-        kv("Heiken Ashi:", heikenLine.split(": ")[1] ?? heikenLine),
-        kv("RSI:", rsiLine.split(": ")[1] ?? rsiLine),
-        kv("MACD:", macdLine.split(": ")[1] ?? macdLine),
-        kv("Delta 1/3:", deltaLine.split(": ")[1] ?? deltaLine),
-        kv("VWAP:", vwapLine.split(": ")[1] ?? vwapLine),
-        "",
-        sepLine(),
-        "",
-        kv("POLYMARKET:", polyHeaderValue),
-        liquidity !== null ? kv("Liquidity:", formatNumber(liquidity, 0)) : null,
-        settlementLeftMin !== null ? kv("Time left:", `${polyTimeLeftColor}${fmtTimeLeft(settlementLeftMin)}${ANSI.reset}`) : null,
-        priceToBeat !== null ? kv("PRICE TO BEAT: ", `$${formatNumber(priceToBeat, 0)}`) : kv("PRICE TO BEAT: ", `${ANSI.gray}-${ANSI.reset}`),
-        currentPriceLine,
-        "",
-        sepLine(),
-        "",
-        binanceSpotKvLine,
-        "",
-        sepLine(),
-        "",
-        kv("ET | Session:", `${ANSI.white}${fmtEtTime(new Date())}${ANSI.reset} | ${ANSI.white}${getBtcSession(new Date())}${ANSI.reset}`),
-        "",
-        sepLine(),
-        centerText(`${ANSI.dim}${ANSI.gray}created by @krajekis${ANSI.reset}`, screenWidth())
-      ].filter((x) => x !== null);
+      lines.push(simPanel);
+      lines.push(sepLine("━"));
+      lines.push(centerText(`${ANSI.gray}${fmtEtTime(new Date())} ET | ${getBtcSession(new Date())} | #${ticks}${ANSI.reset}`, screenWidth()));
 
       renderScreen(lines.join("\n") + "\n");
-
-      prevSpotPrice = spotPrice ?? prevSpotPrice;
-      prevCurrentPrice = currentPrice ?? prevCurrentPrice;
-
-      appendCsvRow("./logs/signals.csv", header, [
-        new Date().toISOString(),
-        timing.elapsedMinutes.toFixed(3),
-        timeLeftMin.toFixed(3),
-        regimeInfo.regime,
-        signal,
-        timeAware.adjustedUp,
-        timeAware.adjustedDown,
-        marketUp,
-        marketDown,
-        edge.edgeUp,
-        edge.edgeDown,
-        rec.action === "ENTER" ? `${rec.side}:${rec.phase}:${rec.strength}` : "NO_TRADE"
-      ]);
     } catch (err) {
       console.log("────────────────────────────");
-      console.log(`Error: ${err?.message ?? String(err)}`);
+      console.log(`Global Loop Error: ${err?.message ?? String(err)}`);
       console.log("────────────────────────────");
     }
 

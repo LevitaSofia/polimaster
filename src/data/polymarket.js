@@ -1,4 +1,9 @@
 import { CONFIG } from "../config.js";
+import { ClobClient } from "@polymarket/clob-client";
+import { ethers } from "ethers";
+
+// Fallback headers
+const relayerHeaders = {};
 
 function toNumber(x) {
   const n = Number(x);
@@ -9,7 +14,7 @@ export async function fetchMarketBySlug(slug) {
   const url = new URL("/markets", CONFIG.gammaBaseUrl);
   url.searchParams.set("slug", slug);
 
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(5000), headers: relayerHeaders });
   if (!res.ok) {
     throw new Error(`Gamma markets error: ${res.status} ${await res.text()}`);
   }
@@ -29,7 +34,7 @@ export async function fetchMarketsBySeriesSlug({ seriesSlug, limit = 50 }) {
   url.searchParams.set("enableOrderBook", "true");
   url.searchParams.set("limit", String(limit));
 
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(5000), headers: relayerHeaders });
   if (!res.ok) {
     throw new Error(`Gamma markets(series) error: ${res.status} ${await res.text()}`);
   }
@@ -45,7 +50,7 @@ export async function fetchLiveEventsBySeriesId({ seriesId, limit = 20 }) {
   url.searchParams.set("closed", "false");
   url.searchParams.set("limit", String(limit));
 
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(5000), headers: relayerHeaders });
   if (!res.ok) {
     throw new Error(`Gamma events(series_id) error: ${res.status} ${await res.text()}`);
   }
@@ -73,7 +78,7 @@ export async function fetchActiveMarkets({ limit = 200, offset = 0 } = {}) {
   url.searchParams.set("limit", String(limit));
   url.searchParams.set("offset", String(offset));
 
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(5000), headers: relayerHeaders });
   if (!res.ok) {
     throw new Error(`Gamma markets(active) error: ${res.status} ${await res.text()}`);
   }
@@ -146,7 +151,7 @@ export async function fetchClobPrice({ tokenId, side }) {
   url.searchParams.set("token_id", tokenId);
   url.searchParams.set("side", side);
 
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(5000), headers: relayerHeaders });
   if (!res.ok) {
     throw new Error(`CLOB price error: ${res.status} ${await res.text()}`);
   }
@@ -158,7 +163,7 @@ export async function fetchOrderBook({ tokenId }) {
   const url = new URL("/book", CONFIG.clobBaseUrl);
   url.searchParams.set("token_id", tokenId);
 
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(5000), headers: relayerHeaders });
   if (!res.ok) {
     throw new Error(`CLOB book error: ${res.status} ${await res.text()}`);
   }
@@ -199,3 +204,151 @@ export function summarizeOrderBook(book, depthLevels = 5) {
     askLiquidity
   };
 }
+
+export function parsePriceToBeat(market) {
+  const text = String(market?.question ?? market?.title ?? "");
+  if (!text) return null;
+  const m = text.match(/price\s*to\s*beat[^\d$]*\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)/i);
+  if (!m) return null;
+  const raw = m[1].replace(/,/g, "");
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function extractNumericFromMarket(market) {
+  const directKeys = [
+    "priceToBeat",
+    "price_to_beat",
+    "strikePrice",
+    "strike_price",
+    "strike",
+    "threshold",
+    "thresholdPrice",
+    "threshold_price",
+    "targetPrice",
+    "target_price",
+    "referencePrice",
+    "reference_price"
+  ];
+
+  for (const k of directKeys) {
+    const v = market?.[k];
+    const n = typeof v === "string" ? Number(v) : typeof v === "number" ? v : NaN;
+    if (Number.isFinite(n)) return n;
+  }
+
+  const seen = new Set();
+  const stack = [{ obj: market, depth: 0 }];
+
+  while (stack.length) {
+    const { obj, depth } = stack.pop();
+    if (!obj || typeof obj !== "object") continue;
+    if (seen.has(obj) || depth > 6) continue;
+    seen.add(obj);
+
+    const entries = Array.isArray(obj) ? obj.entries() : Object.entries(obj);
+    for (const [key, value] of entries) {
+      const k = String(key).toLowerCase();
+      if (value && typeof value === "object") {
+        stack.push({ obj: value, depth: depth + 1 });
+        continue;
+      }
+
+      if (!/(price|strike|threshold|target|beat)/i.test(k)) continue;
+
+      const n = typeof value === "string" ? Number(value) : typeof value === "number" ? value : NaN;
+      if (!Number.isFinite(n)) continue;
+
+      if (n > 1000 && n < 2_000_000) return n;
+    }
+  }
+
+  return null;
+}
+
+export function priceToBeatFromPolymarketMarket(market) {
+  const n = extractNumericFromMarket(market);
+  if (n !== null) return n;
+  return parsePriceToBeat(market);
+}
+
+let cachedClobClient = null;
+
+/**
+ * Envia uma ordem real para o Polymarket CLOB
+ * Utiliza o @polymarket/clob-client para assinar a ordem localmente.
+ */
+export async function placeRelayerOrder({ tokenId, side, price, size }) {
+  if (!process.env.WALLET_PRIVATE_KEY) {
+    throw new Error("Missing WALLET_PRIVATE_KEY. Coloque a sua chave privada da carteira no ficheiro .env!");
+  }
+
+  if (!cachedClobClient) {
+    const wallet = new ethers.Wallet(process.env.WALLET_PRIVATE_KEY);
+    
+    // Ajuste para compatibilidade entre ethers v6 e @polymarket/clob-client (que espera ethers v5)
+    // O SDK chama _signTypedData internamente; mapeamos para o método correto do v6.
+    wallet._signTypedData = (domain, types, value) => {
+      // Removemos o campo EIP712Domain dos types, pois o signTypedData do ethers v6 o adiciona automaticamente
+      const { EIP712Domain, ...relevantTypes } = types;
+      return wallet.signTypedData(domain, relevantTypes, value);
+    };
+
+    // Tenta carregar credenciais existentes do .env para evitar invalidar chaves anteriores
+    let creds = null;
+    if (process.env.POLYMARKET_API_KEY && process.env.POLYMARKET_API_SECRET && process.env.POLYMARKET_API_PASSPHRASE) {
+      creds = {
+        key: process.env.POLYMARKET_API_KEY,
+        secret: process.env.POLYMARKET_API_SECRET,
+        passphrase: process.env.POLYMARKET_API_PASSPHRASE,
+      };
+    }
+
+    // Se não houver credenciais no .env, derivamos novas (formato 2 para Gnosis Safe/Proxy)
+    if (!creds) {
+      const tempClient = new ClobClient("https://clob.polymarket.com", 137, wallet, undefined, 2, process.env.PROXY_ADDRESS);
+      creds = await tempClient.deriveApiKey();
+      console.log("Novas credenciais CLOB geradas:", creds.key);
+    }
+
+    cachedClobClient = new ClobClient("https://clob.polymarket.com", 137, wallet, creds, 2, process.env.PROXY_ADDRESS);
+  }
+
+  const clobClient = cachedClobClient;
+
+  const rawOrder = await clobClient.createOrder({
+    tokenID: tokenId,
+    price: parseFloat(price.toFixed(2)),
+    side: side.toUpperCase(), 
+    size: parseFloat(size.toFixed(2))
+  });
+
+  let res = await clobClient.postOrder(rawOrder);
+  
+  // Se houver erro de API Key inválida ou não autorizada, tentamos regenerar uma vez
+  if (res && res.error && (res.error.includes("Unauthorized") || res.error.includes("Invalid api key"))) {
+    console.warn("API Key inválida detectada. Tentando regenerar credenciais...");
+    const wallet = new ethers.Wallet(process.env.WALLET_PRIVATE_KEY);
+    wallet._signTypedData = (domain, types, value) => {
+      const { EIP712Domain, ...relevantTypes } = types;
+      return wallet.signTypedData(domain, relevantTypes, value);
+    };
+    
+    const tempClient = new ClobClient("https://clob.polymarket.com", 137, wallet, undefined, 2, process.env.PROXY_ADDRESS);
+    const newCreds = await tempClient.deriveApiKey();
+    cachedClobClient = new ClobClient("https://clob.polymarket.com", 137, wallet, newCreds, 2, process.env.PROXY_ADDRESS);
+    
+    // Tenta enviar novamente com as novas credenciais
+    res = await cachedClobClient.postOrder(rawOrder);
+  }
+
+  if (res && res.error) {
+    throw new Error(`CLOB Order Error: ${res.error}`);
+  }
+  if (res && res.success === false) {
+    throw new Error(`CLOB Order Failed: ${res.errorMsg || 'unknown reason'}`);
+  }
+
+  return res;
+}
+

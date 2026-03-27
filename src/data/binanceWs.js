@@ -12,7 +12,8 @@ function buildWsUrl(symbol) {
   return `wss://stream.binance.com:9443/ws/${s}@trade`;
 }
 
-export function startBinanceTradeStream({ symbol = CONFIG.symbol, onUpdate } = {}) {
+export function startBinanceTradeStream({ symbol, onUpdate } = {}) {
+  if (!symbol) throw new Error("startBinanceTradeStream requires a symbol");
   let ws = null;
   let closed = false;
   let reconnectMs = 500;

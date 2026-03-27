@@ -5,13 +5,14 @@ function toNumber(x) {
   return Number.isFinite(n) ? n : null;
 }
 
-export async function fetchKlines({ interval, limit }) {
+export async function fetchKlines({ symbol, interval, limit }) {
+  if (!symbol) throw new Error("fetchKlines requires a symbol");
   const url = new URL("/api/v3/klines", CONFIG.binanceBaseUrl);
-  url.searchParams.set("symbol", CONFIG.symbol);
+  url.searchParams.set("symbol", symbol);
   url.searchParams.set("interval", interval);
   url.searchParams.set("limit", String(limit));
 
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
   if (!res.ok) {
     throw new Error(`Binance klines error: ${res.status} ${await res.text()}`);
   }
@@ -28,10 +29,11 @@ export async function fetchKlines({ interval, limit }) {
   }));
 }
 
-export async function fetchLastPrice() {
+export async function fetchLastPrice(symbol) {
+  if (!symbol) throw new Error("fetchLastPrice requires a symbol");
   const url = new URL("/api/v3/ticker/price", CONFIG.binanceBaseUrl);
-  url.searchParams.set("symbol", CONFIG.symbol);
-  const res = await fetch(url);
+  url.searchParams.set("symbol", symbol);
+  const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
   if (!res.ok) {
     throw new Error(`Binance last price error: ${res.status} ${await res.text()}`);
   }

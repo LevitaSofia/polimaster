@@ -25,7 +25,7 @@ function toNumber(x) {
 }
 
 export function startChainlinkPriceStream({
-  aggregator = CONFIG.chainlink.btcUsdAggregator,
+  aggregator,
   decimals = 8,
   onUpdate
 } = {}) {

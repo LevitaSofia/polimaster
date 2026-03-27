@@ -13,12 +13,17 @@ export function scoreDirection(inputs) {
     failedVwapReclaim
   } = inputs;
 
-  let up = 1;
-  let down = 1;
+  // Inércia de base: ajustada para 3 para permitir que o consenso chegue a 80%+
+  let up = 3;
+  let down = 3;
+  
+  const vwapDist = (price !== null && vwap !== null) ? (price - vwap) / vwap : 0;
+  const threshold = 0.0003; // 0.03%
 
   if (price !== null && vwap !== null) {
-    if (price > vwap) up += 2;
-    if (price < vwap) down += 2;
+    if (vwapDist > threshold) up += 3;
+    else if (vwapDist < -threshold) down += 3;
+    else { up += 0.5; down += 0.5; }
   }
 
   if (vwapSlope !== null) {
@@ -27,6 +32,10 @@ export function scoreDirection(inputs) {
   }
 
   if (rsi !== null && rsiSlope !== null) {
+    // Filtro de Exaustão (RSI): Evita topo/fundo esticado
+    if (rsi > 80) up -= 5;
+    if (rsi < 20) down -= 5;
+
     if (rsi > 55 && rsiSlope > 0) up += 2;
     if (rsi < 45 && rsiSlope < 0) down += 2;
   }
@@ -53,7 +62,8 @@ export function scoreDirection(inputs) {
 }
 
 export function applyTimeAwareness(rawUp, remainingMinutes, windowMinutes) {
-  const timeDecay = clamp(remainingMinutes / windowMinutes, 0, 1);
-  const adjustedUp = clamp(0.5 + (rawUp - 0.5) * timeDecay, 0, 1);
+  // Removido penalidade artificial de tempo para permitir entradas reais do Sniper baseadas apenas no placar da Análise Técnica
+  const timeDecay = 1.0;
+  const adjustedUp = clamp(rawUp, 0, 1);
   return { timeDecay, adjustedUp, adjustedDown: 1 - adjustedUp };
 }

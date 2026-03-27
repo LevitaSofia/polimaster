@@ -10,19 +10,19 @@ const iface = new ethers.Interface(AGGREGATOR_ABI);
 
 let preferredRpcUrl = null;
 
-let cachedDecimals = null;
-let cachedResult = { price: null, updatedAt: null, source: "chainlink" };
-let cachedFetchedAtMs = 0;
-const MIN_FETCH_INTERVAL_MS = 2_000;
+const caches = {}; // aggregator -> { decimals, result, fetchedAt }
+const MIN_FETCH_INTERVAL_MS = 3_000;
 const RPC_TIMEOUT_MS = 1_500;
 
 function getRpcCandidates() {
   const fromList = Array.isArray(CONFIG.chainlink.polygonRpcUrls) ? CONFIG.chainlink.polygonRpcUrls : [];
   const single = CONFIG.chainlink.polygonRpcUrl ? [CONFIG.chainlink.polygonRpcUrl] : [];
   const defaults = [
-    "https://polygon-rpc.com",
-    "https://rpc.ankr.com/polygon",
-    "https://polygon.llamarpc.com"
+    "https://polygon-bor-rpc.publicnode.com",
+    "https://polygon.llamarpc.com",
+    "https://poly-mainnet.gateway.pokt.network/v1/lb/627a34931a7243003a35ac51",
+    "https://1rpc.io/matic",
+    "https://polygon.meowrpc.com"
   ];
 
   const all = [...fromList, ...single, ...defaults].map((s) => String(s).trim()).filter(Boolean);
@@ -39,29 +39,24 @@ function getOrderedRpcs() {
 }
 
 async function jsonRpcRequest(rpcUrl, method, params) {
-  const controller = new AbortController();
-  const t = setTimeout(() => controller.abort(), RPC_TIMEOUT_MS);
+  const payload = { jsonrpc: "2.0", id: 1, method, params };
 
-  try {
-    const res = await fetch(rpcUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      signal: controller.signal
-    });
+  const res = await fetch(rpcUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(RPC_TIMEOUT_MS)
+  });
 
-    if (!res.ok) {
-      throw new Error(`rpc_http_${res.status}`);
-    }
-
-    const data = await res.json();
-    if (data.error) {
-      throw new Error(`rpc_error_${data.error.code}`);
-    }
-    return data.result;
-  } finally {
-    clearTimeout(t);
+  if (!res.ok) {
+    throw new Error(`rpc_http_${res.status}`);
   }
+
+  const data = await res.json();
+  if (data.error) {
+    throw new Error(`rpc_error_${data.error.code}`);
+  }
+  return data.result;
 }
 
 async function ethCall(rpcUrl, to, data) {
@@ -85,46 +80,49 @@ async function fetchLatestRoundData(rpcUrl, aggregator) {
   };
 }
 
-export async function fetchChainlinkBtcUsd() {
-  if ((!CONFIG.chainlink.polygonRpcUrl && (!CONFIG.chainlink.polygonRpcUrls || CONFIG.chainlink.polygonRpcUrls.length === 0)) || !CONFIG.chainlink.btcUsdAggregator) {
+export async function fetchChainlinkPrice(aggregator) {
+  if (!aggregator) {
     return { price: null, updatedAt: null, source: "missing_config" };
   }
 
   const now = Date.now();
-  if (cachedFetchedAtMs && now - cachedFetchedAtMs < MIN_FETCH_INTERVAL_MS) {
-    return cachedResult;
+  if (!caches[aggregator]) {
+    caches[aggregator] = { decimals: null, result: { price: null, updatedAt: null, source: "chainlink" }, fetchedAtMs: 0 };
+  }
+  const cache = caches[aggregator];
+
+  if (cache.fetchedAtMs && now - cache.fetchedAtMs < MIN_FETCH_INTERVAL_MS) {
+    return cache.result;
   }
 
   const rpcs = getOrderedRpcs();
   if (rpcs.length === 0) return { price: null, updatedAt: null, source: "missing_config" };
 
-  const aggregator = CONFIG.chainlink.btcUsdAggregator;
-
   for (const rpc of rpcs) {
     preferredRpcUrl = rpc;
     try {
-      if (cachedDecimals === null) {
-        cachedDecimals = await fetchDecimals(rpc, aggregator);
+      if (cache.decimals === null) {
+        cache.decimals = await fetchDecimals(rpc, aggregator);
       }
 
       const round = await fetchLatestRoundData(rpc, aggregator);
       const answer = Number(round.answer);
-      const scale = 10 ** Number(cachedDecimals);
+      const scale = 10 ** Number(cache.decimals);
       const price = answer / scale;
 
-      cachedResult = {
+      cache.result = {
         price,
         updatedAt: Number(round.updatedAt) * 1000,
         source: "chainlink"
       };
-      cachedFetchedAtMs = now;
+      cache.fetchedAtMs = now;
       preferredRpcUrl = rpc;
-      return cachedResult;
+      return cache.result;
     } catch {
-      cachedDecimals = null;
+      cache.decimals = null;
       continue;
     }
   }
 
-  return cachedResult;
+  return cache.result;
 }
